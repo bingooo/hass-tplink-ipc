@@ -69,4 +69,18 @@ class LensMaskSwitch(SwitchEntity):
 
     async def async_update(self) -> None:
         """Fetch the latest state of the lens mask."""
-        self._attr_is_on = await self._execute_api_call(self._client.get_lens_mask_status)
+        try:
+            self._attr_is_on = await self.hass.async_add_executor_job(
+                self._client.get_lens_mask_status
+            )
+        except TPIPCApiError:
+            # Raising during update_before_add would prevent all future polls.
+            if self._attr_available:
+                _LOGGER.info("Lens mask unavailable for %s", self._client.base_url)
+            self._attr_available = False
+            self._attr_is_on = None
+            return
+
+        if not self._attr_available:
+            _LOGGER.info("Lens mask available again for %s", self._client.base_url)
+        self._attr_available = True
