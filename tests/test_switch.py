@@ -24,12 +24,14 @@ class TestLensMaskSwitch(IsolatedAsyncioTestCase):
             TPIPCApiError("still offline"),
             True,
         ]
-        for _ in range(2):
-            await self.switch.async_update()
-            self.assertFalse(self.switch.available)
-            self.assertTrue(self.switch.should_poll)
+        with self.assertLogs("custom_components.tplink_ipc.switch", "INFO") as logs:
+            for _ in range(2):
+                await self.switch.async_update()
+                self.assertFalse(self.switch.available)
+                self.assertTrue(self.switch.should_poll)
 
-        await self.switch.async_update()
+            await self.switch.async_update()
+        self.assertEqual(len(logs.records), 2)
         self.assertTrue(self.switch.available)
         self.assertTrue(self.switch.is_on)
 

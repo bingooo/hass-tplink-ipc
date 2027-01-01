@@ -16,6 +16,19 @@ class TPIPCApiError(Exception):
         super().__init__(message)
         self.error_code = error_code
 
+
+def _require_object(value: Any) -> dict[str, Any]:
+    """Reject non-object JSON before looking up camera fields."""
+    if not isinstance(value, dict):
+        raise TPIPCApiError("Expected a JSON object in camera response.")
+    return value
+
+
+def _is_success_code(code: Any) -> bool:
+    """Accept numeric and string zero without treating JSON false as zero."""
+    return not isinstance(code, bool) and code in (0, "0")
+
+
 class TPLinkIPCApiClient:
     """A client to interact with TPIPC devices over non-secure HTTP."""
     
@@ -50,19 +63,19 @@ class TPLinkIPCApiClient:
         url = f"{self.base_url}/pc/Content.htm"
         try:
             response = requests.get(url, timeout=5)
-            # response.raise_for_status()
-            data = response.json()
-            auth_data = data.get("data", {})
+            # Some cameras return the login challenge with HTTP 401.
+            data = _require_object(response.json())
+            auth_data = _require_object(data.get("data"))
             nonce = auth_data.get("nonce")
             key = auth_data.get("key")
             encrypt_type = auth_data.get("encrypt_type")
-            
-            _LOGGER.debug(f"Auth data, {auth_data}")
 
             if not nonce:
                 raise TPIPCApiError("Failed to get nonce from device.", data)
-            if not key:
+            if not isinstance(key, str) or not key:
                 raise TPIPCApiError("Failed to get public key from device.", data)
+            if isinstance(encrypt_type, list) and not encrypt_type:
+                raise TPIPCApiError("Camera returned an empty encryption type list.")
             
             return {
                 "nonce": nonce,
@@ -80,9 +93,12 @@ class TPLinkIPCApiClient:
         key = auth_info["key"]
         encrypt_type = auth_info["encrypt_type"]
         
-        encrypted_password, encrypt_type_to_use = auth.encrypt_password(
-            self.password, nonce, key, encrypt_type
-        )
+        try:
+            encrypted_password, encrypt_type_to_use = auth.encrypt_password(
+                self.password, nonce, key, encrypt_type
+            )
+        except ValueError as err:
+            raise TPIPCApiError("Failed to encrypt camera login credentials.") from err
         
         url = f"{self.base_url}/"
         payload = {
@@ -98,11 +114,10 @@ class TPLinkIPCApiClient:
         if encrypt_type_to_use == "3":
             payload["login"]["md5_encrypt_type"] = "1"
         
-        _LOGGER.debug(f"Login payload, {payload}")
         try:
             response = self.session.post(url, json=payload, timeout=5)
             response.raise_for_status()
-            data = response.json()
+            data = _require_object(response.json())
             stok = data.get("stok")
             if not stok:
                 raise TPIPCApiError("Login failed: 'stok' not found in response.", data)
@@ -132,7 +147,7 @@ class TPLinkIPCApiClient:
                 return self._request(payload, retry=False)
 
             response.raise_for_status()
-            data = response.json()
+            data = _require_object(response.json())
             error_code = data.get("error_code", 0)
 
             if error_code == -40401 and retry:
@@ -140,19 +155,24 @@ class TPLinkIPCApiClient:
                 self._reset_auth()
                 return self._request(payload, retry=False)
 
-            if error_code != 0:
-                _LOGGER.warning(f"API returned error: {data}")
+            if not _is_success_code(error_code):
+                _LOGGER.warning("Camera returned an API error.")
 
             return data
         except requests.RequestException as e:
-            raise TPIPCApiError(f"Network error during request: {e}") from e
+            # The request URL contains the session token.
+            raise TPIPCApiError(f"Camera request failed ({type(e).__name__}).") from e
 
     def get_lens_mask_status(self) -> bool:
         """Get the current status of the lens mask."""
         result = self.request(self.PAYLOAD_GET_LENSMASK)
-        status = result.get("lens_mask", {}).get("lens_mask_info", {}).get("enabled")
-        if status is None:
-            raise TPIPCApiError("Could not determine lens mask status from response.", result)
+        error_code = result.get("error_code", 0)
+        if not _is_success_code(error_code):
+            raise TPIPCApiError("Lens mask request failed.", error_code)
+        mask = _require_object(result.get("lens_mask"))
+        status = _require_object(mask.get("lens_mask_info")).get("enabled")
+        if status not in ("on", "off"):
+            raise TPIPCApiError("Could not determine lens mask status from response.")
         return status == "on"
 
     def set_lens_mask_on(self) -> Dict[str, Any]:
